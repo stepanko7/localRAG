@@ -1,0 +1,33 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local data and indexes (never commit books or derived vectors)
+data/
+qdrant_storage/
+*.pdf
+*.epub
+
+# Local secrets
+env.sh
+.env
+.env.*
+!.env.example
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# Evaluation data and output (local datasets may contain private paths/quotes)
+eval/dataset.jsonl
+eval/datasets/
+eval/results.json
+eval/results/
