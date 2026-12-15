@@ -143,24 +143,30 @@ def compute_file_hash(file_path: Path) -> str:
 
 
 def get_indexed_files(client: QdrantClient) -> dict[str, str | None]:
-    """Returns a mapping of {full_source_path: file_hash} already stored in Qdrant."""
+    """Uses Qdrant's Facet API to list unique sources and fetch 1 hash per file."""
+    facet_res = client.facet(
+        collection_name=COLLECTION_NAME,
+        key="metadata.source",
+        limit=100_000,
+    )
+
     indexed: dict[str, str | None] = {}
-    offset = None
-    while True:
-        points, offset = client.scroll(
+    for hit in facet_res.hits:
+        src = str(hit.value)
+        points, _ = client.scroll(
             collection_name=COLLECTION_NAME,
-            limit=500,
-            offset=offset,
-            with_payload=["metadata.source", "metadata.file_hash"],
+            scroll_filter=Filter(
+                must=[FieldCondition(key="metadata.source", match=MatchValue(value=src))]
+            ),
+            limit=1,
+            with_payload=["metadata.file_hash"],
             with_vectors=False,
         )
-        for pt in points:
-            meta = (pt.payload or {}).get("metadata", {})
-            src = meta.get("source")
-            if src and src not in indexed:
-                indexed[src] = meta.get("file_hash")
-        if offset is None:
-            break
+        file_hash = None
+        if points:
+            file_hash = (points[0].payload or {}).get("metadata", {}).get("file_hash")
+        indexed[src] = file_hash
+
     return indexed
 
 
@@ -191,19 +197,6 @@ def load_epub_documents(file_path: str) -> list[Document]:
     if not full_text.strip():
         return []
     return [Document(page_content=full_text, metadata={"source": file_path})]
-
-
-def split_documents(
-    docs: list[Document],
-    chunk_size: int = CHUNK_SIZE,
-    chunk_overlap: int = CHUNK_OVERLAP,
-) -> list[Document]:
-    """Split loaded documents into overlapping character chunks."""
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-    )
-    return splitter.split_documents(docs)
 
 
 def extract_and_chunk_files(folder: Path, client: QdrantClient) -> list:
@@ -260,7 +253,8 @@ def extract_and_chunk_files(folder: Path, client: QdrantClient) -> list:
     if not docs:
         return []
 
-    chunks = split_documents(docs)
+    splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+    chunks = splitter.split_documents(docs)
     print(f"Extracted {len(chunks)} chunks from {processed} file(s).")
     return chunks
 
@@ -280,12 +274,13 @@ def get_vector_store(
             vectors_config={"dense": VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE)},
             sparse_vectors_config={"sparse": SparseVectorParams(index=SparseIndexParams())},
         )
-        # Create keyword index on metadata.source for fast filtered deletions on file updates
-        client.create_payload_index(
-            collection_name=COLLECTION_NAME,
-            field_name="metadata.source",
-            field_schema=PayloadSchemaType.KEYWORD,
-        )
+
+    # Idempotent: ensures Facet API & filtered deletes always have their keyword index
+    client.create_payload_index(
+        collection_name=COLLECTION_NAME,
+        field_name="metadata.source",
+        field_schema=PayloadSchemaType.KEYWORD,
+    )
 
     return QdrantVectorStore(
         client=client,
@@ -321,36 +316,21 @@ def format_docs(docs) -> str:
     return "\n\n---\n\n".join(formatted)
 
 
-def build_answer_prompt() -> ChatPromptTemplate:
-    return ChatPromptTemplate.from_messages([
-        ("system", RAG_SYSTEM_PROMPT),
+def chat_loop(vector_store: QdrantVectorStore, model_name: str):
+    retriever = vector_store.as_retriever(search_kwargs={"k": DEFAULT_TOP_K})
+    llm = ChatOpenRouter(model=model_name, temperature=0.2)
+
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", RAG_SYSTEM_PROMPT        ),
         ("human", "{question}"),
     ])
 
-
-def answer_with_docs(llm, question: str, docs: list[Document]) -> str:
-    """Answer a question from an explicit list of retrieved documents."""
-    chain = build_answer_prompt() | llm | StrOutputParser()
-    return chain.invoke({"context": format_docs(docs), "question": question})
-
-
-def build_rag_chain(
-    vector_store: QdrantVectorStore,
-    model_name: str,
-    k: int = DEFAULT_TOP_K,
-):
-    retriever = vector_store.as_retriever(search_kwargs={"k": k})
-    llm = ChatOpenRouter(model=model_name, temperature=0.2)
-    return (
+    rag_chain = (
         {"context": retriever | format_docs, "question": RunnablePassthrough()}
-        | build_answer_prompt()
+        | prompt
         | llm
         | StrOutputParser()
     )
-
-
-def chat_loop(vector_store: QdrantVectorStore, model_name: str):
-    rag_chain = build_rag_chain(vector_store, model_name)
 
     print(f"\nReady! Hybrid BGE-M3 + '{model_name}' via OpenRouter. Type 'exit' or 'quit' to stop.\n")
     while True:
@@ -405,4 +385,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
