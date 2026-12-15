@@ -255,6 +255,8 @@ def extract_and_chunk_files(folder: Path, client: QdrantClient) -> list:
 
     splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
     chunks = splitter.split_documents(docs)
+    for idx, chunk in enumerate(chunks):
+        chunk.metadata["chunk_index"] = idx
     print(f"Extracted {len(chunks)} chunks from {processed} file(s).")
     return chunks
 
