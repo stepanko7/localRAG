@@ -13,6 +13,7 @@ from qdrant_client.http.models import (
     Distance,
     FieldCondition,
     Filter,
+    MatchAny,
     MatchValue,
     PayloadSchemaType,
     SparseIndexParams,
@@ -43,6 +44,7 @@ VECTOR_SIZE = 1024  # BGE-M3 dense vector dimension
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 150
 DEFAULT_TOP_K = 5
+QDRANT_TIMEOUT = 120  # seconds; default gRPC timeout (5s) is too tight for bulk upserts
 RAG_SYSTEM_PROMPT = (
     "You are a helpful research assistant. Answer the user's question using ONLY "
     "the provided context excerpts. Cite the source filename (and page if available). "
@@ -69,7 +71,7 @@ class FastAPIBGEM3Client:
     def _batch_key(texts: list[str]) -> str:
         hasher = hashlib.blake2b(digest_size=16)
         for t in texts:
-            hasher.update(t.encode("utf-8"))
+            hasher.update(t.encode("utf-8", errors="replace"))
             hasher.update(b"\x00")
         return hasher.hexdigest()
 
@@ -131,7 +133,12 @@ class BGEM3SparseEmbeddings(SparseEmbeddings):
 
 
 def get_qdrant_client(url: str, api_key: str | None) -> QdrantClient:
-    client = QdrantClient(url=url, api_key=api_key, prefer_grpc=True)
+    client = QdrantClient(
+        url=url,
+        api_key=api_key,
+        prefer_grpc=True,
+        timeout=QDRANT_TIMEOUT,
+    )
     # Verify Qdrant container is reachable on startup
     client.get_collections()
     print(f"Connected to Qdrant service at: {url}")
@@ -172,6 +179,16 @@ def get_indexed_files(client: QdrantClient) -> dict[str, str | None]:
         indexed[src] = file_hash
 
     return indexed
+
+
+def sanitize_text(text: str) -> str:
+    """Repair UTF-16 surrogate pairs and replace lone surrogates from PDF extraction."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        repaired = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        return repaired.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def load_pdf_documents(file_path: str) -> list[Document]:
@@ -305,6 +322,7 @@ def extract_and_chunk_files(folder: Path, client: QdrantClient) -> list:
 
             # Stamp normalized path & file hash onto every document before splitting
             for d in loaded_docs:
+                d.page_content = sanitize_text(d.page_content)
                 d.metadata["source"] = source_str
                 d.metadata["file_hash"] = current_hash
 
@@ -448,7 +466,36 @@ def main():
         chunks = extract_and_chunk_files(ingest_dir.resolve(), client)
         if chunks:
             print("Generating dense + sparse BGE-M3 embeddings (1 call per batch) and storing in Qdrant...")
-            ingest_chunks(vector_store, chunks)
+            try:
+                ingest_chunks(vector_store, chunks)
+            except Exception:
+                sources = {
+                    c.metadata.get("source")
+                    for c in chunks
+                    if c.metadata.get("source")
+                }
+                print(
+                    f"[!] Ingestion failed; removing partially indexed vectors for "
+                    f"{len(sources)} file(s) so a retry starts clean..."
+                )
+                try:
+                    client.delete(
+                        collection_name=COLLECTION_NAME,
+                        points_selector=Filter(
+                            must=[
+                                FieldCondition(
+                                    key="metadata.source",
+                                    match=MatchAny(any=list(sources)),
+                                )
+                            ]
+                        ),
+                    )
+                except Exception as cleanup_err:
+                    print(
+                        f"[!] Cleanup also failed ({cleanup_err}). "
+                        "Re-run with --recreate before ingesting again."
+                    )
+                raise
             print("Ingestion complete!")
 
     chat_loop(vector_store, args.model)
