@@ -356,6 +356,7 @@ def chat_loop(vector_store: QdrantVectorStore, model_name: str):
 def main():
     parser = argparse.ArgumentParser(description="Hybrid RAG CLI with BGE-M3, Qdrant Service & OpenRouter")
     parser.add_argument("--ingest", action="store_true", help="Scan current folder for .pdf/.epub files and index them")
+    parser.add_argument("--ingest-dir", metavar="PATH", help="Folder to scan recursively for .pdf/.epub files (implies --ingest)")
     parser.add_argument("--recreate", action="store_true", help="Delete existing Qdrant collection before ingesting")
     parser.add_argument("--embed-url", default=os.getenv("BGE_M3_URL", DEFAULT_BGE_M3_URL), help="FastAPI BGE-M3 server URL")
     parser.add_argument("--model", default="openrouter/free", help="OpenRouter model slug")
@@ -375,8 +376,12 @@ def main():
     client = get_qdrant_client(args.qdrant_url, args.qdrant_api_key)
     vector_store = get_vector_store(client, dense_embeddings, sparse_embeddings, recreate=args.recreate)
 
-    if args.ingest or args.recreate:
-        chunks = extract_and_chunk_files(Path.cwd(), client)
+    ingest_dir = Path(args.ingest_dir).expanduser() if args.ingest_dir else Path.cwd()
+    if args.ingest_dir and not ingest_dir.is_dir():
+        parser.error(f"--ingest-dir is not a directory: {ingest_dir}")
+
+    if args.ingest or args.recreate or args.ingest_dir:
+        chunks = extract_and_chunk_files(ingest_dir.resolve(), client)
         if chunks:
             print("Generating dense + sparse BGE-M3 embeddings (1 call per batch) and storing in Qdrant...")
             ingest_chunks(vector_store, chunks)

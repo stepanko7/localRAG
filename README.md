@@ -95,12 +95,17 @@ Type `exit` or `quit` to stop. Answers stream as they are generated, and each re
 
 ### Using a different folder
 
-The CLI indexes the working directory, so either run it from the folder that holds your books, or install it as a tool once and invoke it anywhere:
+Pass the folder with `--ingest-dir`; it is scanned recursively and implies `--ingest`:
+
+```bash
+uv run localrag --ingest-dir ~/books
+```
+
+You can also install the CLI as a tool and invoke it from anywhere:
 
 ```bash
 uv tool install --editable .
-cd ~/books
-localrag --ingest
+localrag --ingest-dir ~/books
 ```
 
 ## Configuration
@@ -122,6 +127,7 @@ The CLI loads `.env` from the project root and also reads the process environmen
 | Flag | Default | Meaning |
 |---|---|---|
 | `--ingest` | off | Index `.pdf` and `.epub` files found under the current directory |
+| `--ingest-dir PATH` | current directory | Recursively index `.pdf` and `.epub` files under `PATH` (implies `--ingest`) |
 | `--recreate` | off | Drop the collection first, then re-index everything |
 | `--embed-url` | `$BGE_M3_URL` | Embedding service base URL |
 | `--qdrant-url` | `$QDRANT_URL` | Qdrant base URL |
