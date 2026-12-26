@@ -1,7 +1,11 @@
 import argparse
 import hashlib
 import os
+import posixpath
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 import httpx
 from dotenv import load_dotenv
 from qdrant_client import QdrantClient
@@ -185,8 +189,68 @@ def load_pdf_documents(file_path: str) -> list[Document]:
     return docs
 
 
+def _load_epub_documents_from_zip(file_path: str) -> list[Document]:
+    """Best-effort EPUB reader for archives with missing manifest entries."""
+    with zipfile.ZipFile(file_path) as zf:
+        names = set(zf.namelist())
+        opf_path = None
+        try:
+            container = ET.fromstring(zf.read("META-INF/container.xml"))
+            for elem in container.iter():
+                if elem.tag.endswith("rootfile") and elem.get("full-path"):
+                    opf_path = elem.get("full-path")
+                    break
+        except (KeyError, ET.ParseError):
+            pass
+
+        html_paths: list[str] = []
+        if opf_path and opf_path in names:
+            opf_dir = posixpath.dirname(opf_path)
+            try:
+                opf = ET.fromstring(zf.read(opf_path))
+                manifest: dict[str, str] = {}
+                for elem in opf.iter():
+                    tag = elem.tag.rsplit("}", 1)[-1]
+                    if tag == "item" and elem.get("id") and elem.get("href"):
+                        href = unquote(elem.get("href").split("#", 1)[0])
+                        manifest[elem.get("id")] = posixpath.normpath(
+                            posixpath.join(opf_dir, href)
+                        )
+                for elem in opf.iter():
+                    tag = elem.tag.rsplit("}", 1)[-1]
+                    if tag == "itemref" and elem.get("idref") in manifest:
+                        path = manifest[elem.get("idref")]
+                        if path.lower().endswith((".html", ".xhtml", ".htm")) and path in names:
+                            html_paths.append(path)
+            except ET.ParseError:
+                pass
+
+        if not html_paths:
+            html_paths = sorted(
+                n for n in names
+                if n.lower().endswith((".html", ".xhtml", ".htm"))
+            )
+
+        chapters = []
+        for path in html_paths:
+            soup = BeautifulSoup(zf.read(path), "html.parser")
+            text = soup.get_text(separator="\n", strip=True)
+            if text:
+                chapters.append(text)
+
+    full_text = "\n\n".join(chapters)
+    if not full_text.strip():
+        return []
+    return [Document(page_content=full_text, metadata={"source": file_path})]
+
+
 def load_epub_documents(file_path: str) -> list[Document]:
-    book = epub.read_epub(file_path)
+    try:
+        book = epub.read_epub(file_path)
+    except Exception as e:
+        print(f"  [!] EPUB malformed ({e}); reading HTML entries directly from archive...")
+        return _load_epub_documents_from_zip(file_path)
+
     chapters = []
     for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
         soup = BeautifulSoup(item.get_content(), "html.parser")
