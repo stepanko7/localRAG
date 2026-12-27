@@ -3,7 +3,8 @@
 Hybrid retrieval-augmented generation over your own PDF and EPUB library. Documents never leave your machine: text extraction, chunking, embedding and vector search all run locally. Only the final answer generation calls out, to an OpenRouter model you choose.
 
 - **Hybrid retrieval** — BGE-M3 dense embeddings plus sparse lexical weights, fused by Qdrant.
-- **Incremental ingestion** — files are hashed; unchanged books are skipped, modified ones have only their own vectors replaced.
+- **Incremental ingestion** — files are hashed; unchanged books are skipped, modified ones have only their own vectors replaced. `--ingest-dir PATH` indexes any folder recursively.
+- **Resilient extraction** — malformed EPUBs with missing manifest entries fall back to direct archive parsing, and invalid Unicode from PDF extraction is repaired before chunking.
 - **Grounded answers with citations** — the model sees retrieved excerpts only, and is told to cite the file (and page, for PDFs) or say it does not know.
 - **Two small services** — a stateless CLI and an embedding server, each replaceable on its own.
 
@@ -148,7 +149,9 @@ The CLI loads `.env` from the project root and also reads the process environmen
 
 **Grounded prompting with citations.** The prompt restricts the model to retrieved excerpts, requires file and page citations, and permits "I don't know". That keeps answers checkable and makes an empty retrieval visible instead of silently hallucinated over.
 
-**Batch embedding and batching on insert.** Embedding requests and Qdrant upserts are batched (32 texts per embedding request, 64 chunks per upsert), and the embedding client caches the last batch to avoid duplicate work when the same chunks are requested twice during a run.
+**Batch embedding and batching on insert.** Embedding requests and Qdrant upserts are batched (32 texts per embedding request, 64 chunks per upsert), and the embedding client caches the last batch to avoid duplicate work when the same chunks are requested twice during a run. The Qdrant client uses a 120-second timeout rather than the 5-second gRPC default, since bulk upserts and index operations can stall briefly on large collections.
+
+**Failure cleanup.** If an ingestion run raises during embedding or upsert, points written for that run's source files are deleted in a single filter operation before the error is re-raised, so the next run can retry cleanly instead of treating partially indexed files as unchanged.
 
 ## Evaluation
 
@@ -200,7 +203,7 @@ Covers chunking (metadata preservation and overlap), hashing (SHA-256 and chunk 
 - **Fixed-size chunking.** Prose is split by character count, not structure. Headings and chapter boundaries are not preserved, and a long argument can be cut mid-thought.
 - **No reranker.** The top 5 come straight from fused retrieval; a cross-encoder pass would improve precision at the cost of latency.
 - **Renamed or deleted files leave orphaned vectors.** Change detection is keyed on absolute path and content hash. A rename looks like a new file, and a deletion is not noticed until `--recreate`. Cleaning up orphans is on the roadmap.
-- **Partial ingest is possible.** If the process dies mid-run, some batches may be stored and others not. Re-running is safe; `--recreate` gives a clean rebuild.
+- **Partial ingest after a hard kill.** Caught failures clean up their partial vectors automatically, but if the process is killed mid-run some batches may remain stored with the current hash. Use `--recreate` to rebuild cleanly in that case.
 - **Single-user and unauthenticated by default.** The CLI is interactive, and the local services rely on Qdrant's API key as their only gate. Do not expose the ports.
 - **One collection, no filters.** Queries search the whole library; there is no per-book or per-tag scoping yet.
 
@@ -231,9 +234,10 @@ start_services.sh
 - [ ] Orphan cleanup for renamed and deleted files
 - [ ] GPU / FP16 profile for the embedding service
 
-## Related project
+## Related projects
 
-Embeddings are served by [**bge-m3-flagemb-fastapi-server**](https://github.com/stepanko7/bge-m3-flagemb-fastapi-server), a companion FastAPI service exposing dense, sparse and ColBERT vectors from a single endpoint. Clone it alongside this repository (the quickstart assumes `../bge-m3-flagemb-fastapi-server`).
+- [**bge-m3-flagemb-fastapi-server**](https://github.com/stepanko7/bge-m3-flagemb-fastapi-server) — the companion FastAPI service that serves BGE-M3 dense, sparse and ColBERT vectors from a single endpoint. Clone it alongside this repository (the quickstart assumes `../bge-m3-flagemb-fastapi-server`).
+- [**local-rag-mcp**](https://github.com/stepanko7/local-rag-mcp) — an MCP server companion that exposes this local RAG knowledge base to MCP-compatible clients.
 
 ## License
 
